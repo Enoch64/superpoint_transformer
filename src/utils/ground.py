@@ -1,4 +1,5 @@
 import time
+import logging
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -11,6 +12,7 @@ from src.utils.partition import xy_partition
 from src.utils.point import is_xyz_tensor
 from src.utils.neighbors import knn_2
 
+log = logging.getLogger(__name__)
 
 
 __all__ = [
@@ -113,15 +115,18 @@ def single_plane_model(pos, random_state=0, residual_threshold=1e-3):
     """
     assert is_xyz_tensor(pos)
 
-    if pos.is_cpu:
-        xy = pos[:, :2].cpu().numpy()
-        z = pos[:, 2].cpu().numpy()
+    # Always use the CPU sklearn path. torch_ransac3d's plane_fit causes
+    # C-heap memory corruption (double free / malloc corruption) on small
+    # clouds such as PartNet's 10k-point objects, crashing the process.
+    # The sklearn RANSACRegressor is robust and fast enough for object-scale
+    # data; it also handles the GPU-tensor case via .cpu().numpy().
+    xy = pos[:, :2].cpu().numpy()
+    z = pos[:, 2].cpu().numpy()
 
-        # Search the ground plane using RANSAC
+    try:
         ransac = RANSACRegressor(
             random_state=random_state,
-            residual_threshold=residual_threshold).fit(
-            xy, z)
+            residual_threshold=residual_threshold).fit(xy, z)
 
         def predict_elevation(pos_query):
             assert is_xyz_tensor(pos_query)
@@ -130,23 +135,16 @@ def single_plane_model(pos, random_state=0, residual_threshold=1e-3):
             z = pos_query[:, 2]
             return z - torch.from_numpy(ransac.predict(xy.cpu().numpy())).to(device)
 
-    else:
-        result = plane_fit(
-            pts=pos,
-            thresh=residual_threshold,
-            max_iterations=100,
-            iterations_per_batch=100,
-            epsilon=1e-8,
-            device=pos.device)
-
-        # result.equation holds: [a, b, c, d] for ax + by + cz + d = 0
-        w = result.equation[:-1]
-        b = result.equation[-1]
+    except ValueError:
+        # Too few ground points to fit a plane (e.g. a single-point filtered
+        # subset on a small object cloud). Fall back to raw Z as elevation.
+        log.warning(
+            f"RANSAC plane fit failed (n_samples={len(z)}) — "
+            "falling back to raw-Z elevation.")
 
         def predict_elevation(pos_query):
             assert is_xyz_tensor(pos_query)
-            delta_z = (torch.matmul(pos_query, w) + b) / w[2]
-            return delta_z
+            return pos_query[:, 2]
 
     return predict_elevation
 

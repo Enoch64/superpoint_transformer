@@ -57,7 +57,7 @@ def atomic_to_histogram(item, idx, n_bins=None):
         "2D tensors"
 
     # Initialization
-    N = idx.max() + 1
+    N = idx.max().item() + 1
     n_bins = item.max() + 1 if n_bins is None else n_bins
     device = item.device
 
