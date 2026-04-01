@@ -58,7 +58,6 @@ def atomic_to_histogram(item, idx, n_bins=None):
 
     # Initialization
     N = idx.max().item() + 1
-    n_bins = item.max() + 1 if n_bins is None else n_bins
     device = item.device
 
     # Cast item to long values to avoid overflow, since we will be
@@ -71,6 +70,14 @@ def atomic_to_histogram(item, idx, n_bins=None):
     # be histograms and will simply scatter_sum them
     if item.ndim == 2:
         return scatter_sum(item, idx, dim=0)
+
+    item_max = int(item.max().item())
+    n_bins = item_max + 1 if n_bins is None else n_bins
+    if n_bins <= item_max:
+        raise ValueError(
+            "atomic_to_histogram received insufficient bins: "
+            f"max label {item_max} requires at least {item_max + 1} bins, "
+            f"but got n_bins={n_bins}.")
 
     # Aggregate the same-item same-idx values in a 2D histogram
     hist_idx = n_bins * idx + item

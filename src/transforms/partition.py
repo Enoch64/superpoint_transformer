@@ -1,5 +1,13 @@
-import torch
+from __future__ import annotations
+
+import os
+import logging
+from collections import defaultdict, deque
+from pathlib import Path
+
 import numpy as np
+import torch
+import trimesh
 from torch_scatter import scatter_sum, scatter_mean
 from omegaconf import OmegaConf
 from pycut_pursuit.cp_d0_dist import cp_d0_dist
@@ -17,7 +25,14 @@ from src.utils.components import merge_components_by_contour_prior_on_data
 from src.nn import CatFusion
 
 
-__all__ = ['CutPursuitPartition', 'GridPartition', 'GreedyContourPriorPartition']
+__all__ = [
+    'CutPursuitPartition',
+    'GridPartition',
+    'GreedyContourPriorPartition',
+    'MeshHierarchyPartition']
+
+
+log = logging.getLogger(__name__)
 
 class CutPursuitPartition(Transform):
     """Partition a graph contained in a `Data` object using cut-pursuit.
@@ -651,3 +666,1037 @@ class GreedyContourPriorPartition(Transform):
         data.x = self.feature_fusion(data.x, data.pos * self.spatial_weight)
 
         return data
+
+
+class MeshHierarchyPartition(Transform):
+    """CoACD mesh hierarchy partition used inside the SPT pipeline."""
+
+    _IN_TYPE = Data
+    _OUT_TYPE = NAG
+
+    def __init__(
+            self,
+            samples_per_component=2048,
+            total_samples=64000,
+            component_gap_eps=1e-5,
+            coacd_output_dir=None,
+            **kwargs):
+        self.samples_per_component = samples_per_component
+        self.total_samples = total_samples
+        self.component_gap_eps = component_gap_eps
+        default_out = Path('data') / 'coacd_out'
+        output_dir = coacd_output_dir if coacd_output_dir is not None else default_out
+        self.coacd_output_dir = Path(output_dir)
+        self.coacd_mesh_filename = kwargs.pop('coacd_mesh_filename', 'coacd_hulls.glb')
+        self.orig_mesh_attr = kwargs.pop('orig_mesh_attr', 'orig_mesh')
+        self.orig_mesh_path_attr = kwargs.pop('orig_mesh_path_attr', 'orig_mesh_path')
+        if kwargs:
+            log.warning(
+                "MeshHierarchyPartition received unsupported kwargs: %s",
+                sorted(kwargs.keys()))
+
+    def _process(self, data):
+        coacd_mesh, orig_mesh = self._resolve_meshes(data)
+        builder = MeshHierarchyBuilder(
+            total_samples=self.total_samples,
+            component_gap_eps=self.component_gap_eps,
+            max_samples_per_component=self.samples_per_component)
+        nag = builder.build(coacd_mesh, orig_mesh)
+        try:
+            nag = nag.to(data.device)
+        except Exception:
+            pass
+        return nag
+
+    def _resolve_meshes(self, data):
+        components = getattr(data, 'coacd_components', None)
+        coacd_mesh = getattr(data, 'coacd_mesh', None)
+        coacd_mesh_path = getattr(data, 'coacd_mesh_path', None)
+
+        if coacd_mesh is None and components is None:
+            if coacd_mesh_path is None:
+                coacd_mesh_path = self._infer_coacd_mesh_path(data)
+            if coacd_mesh_path is not None:
+                coacd_mesh = self._load_mesh_from_path(coacd_mesh_path)
+
+        if components is None and coacd_mesh is not None:
+            components = coacd_mesh.split(only_watertight=False)
+
+        if coacd_mesh is None and components is not None and len(components) > 0:
+            coacd_mesh = trimesh.util.concatenate(components)
+
+        if components is None or len(components) == 0:
+            raise ValueError("No convex components found for partitioning")
+        if coacd_mesh is None:
+            raise ValueError("MeshHierarchyPartition could not reconstruct a CoACD mesh")
+
+        orig_mesh = self._resolve_orig_mesh(data)
+        return coacd_mesh, orig_mesh
+
+    def _infer_coacd_mesh_path(self, data):
+        cloud_id_int = getattr(data, 'cloud_id_int', None)
+        if cloud_id_int is None:
+            return None
+        if hasattr(cloud_id_int, 'numel') and cloud_id_int.numel() > 0:
+            cloud_id_int = int(cloud_id_int.reshape(-1)[0].item())
+        elif isinstance(cloud_id_int, (list, tuple)) and len(cloud_id_int) > 0:
+            cloud_id_int = int(cloud_id_int[0])
+        else:
+            try:
+                cloud_id_int = int(cloud_id_int)
+            except Exception:
+                return None
+
+        if cloud_id_int < 0:
+            return None
+
+        candidate_path = self.coacd_output_dir / str(cloud_id_int) / self.coacd_mesh_filename
+        return str(candidate_path) if candidate_path.exists() else None
+
+    def _resolve_orig_mesh(self, data):
+        orig_mesh = getattr(data, self.orig_mesh_attr, None)
+        if orig_mesh is not None:
+            return orig_mesh
+        orig_mesh_path = getattr(data, self.orig_mesh_path_attr, None)
+        if orig_mesh_path is not None:
+            return self._load_mesh_from_path(orig_mesh_path)
+        return None
+
+    @staticmethod
+    def _load_mesh_from_path(mesh_path):
+        if mesh_path is None:
+            return None
+
+        if isinstance(mesh_path, (list, tuple)):
+            if len(mesh_path) == 0:
+                return None
+            mesh_path = mesh_path[0]
+
+        mesh = trimesh.load_mesh(str(mesh_path), process=False)
+
+        if isinstance(mesh, trimesh.Scene):
+            meshes = [g for g in mesh.geometry.values() if isinstance(g, trimesh.Trimesh)]
+            if not meshes:
+                return None
+            mesh = trimesh.util.concatenate(meshes)
+        elif isinstance(mesh, list):
+            meshes = [g for g in mesh if isinstance(g, trimesh.Trimesh)]
+            if not meshes:
+                return None
+            mesh = trimesh.util.concatenate(meshes)
+
+        return mesh
+
+
+def construct_adjacency_graph(mesh, eps=1e-5, components=None):
+    def minkowski_gap(c1, c2):
+        bmin1, bmax1 = c1.bounds
+        bmin2, bmax2 = c2.bounds
+
+        dx = max(bmin2[0] - bmax1[0], bmin1[0] - bmax2[0], 0.0)
+        dy = max(bmin2[1] - bmax1[1], bmin1[1] - bmax2[1], 0.0)
+        dz = max(bmin2[2] - bmax1[2], bmin1[2] - bmax2[2], 0.0)
+        box_gap = float(np.sqrt(dx * dx + dy * dy + dz * dz))
+
+        if box_gap > eps:
+            return box_gap
+
+        max_samples = 64
+        centers1 = c1.triangles_center
+        centers2 = c2.triangles_center
+
+        if len(centers1) > max_samples:
+            idx1 = np.linspace(0, len(centers1) - 1, max_samples, dtype=int)
+            centers1 = centers1[idx1]
+        if len(centers2) > max_samples:
+            idx2 = np.linspace(0, len(centers2) - 1, max_samples, dtype=int)
+            centers2 = centers2[idx2]
+
+        if centers1.size == 0 or centers2.size == 0:
+            return box_gap
+
+        diff = centers1[:, None, :] - centers2[None, :, :]
+        norms = np.linalg.norm(diff, axis=2)
+        return float(np.min(norms)) if norms.size > 0 else box_gap
+
+    comps = components if components is not None else mesh.split(only_watertight=False)
+    log.info("%d components found", len(comps))
+    adj = {i: set() for i in range(len(comps))}
+
+    for i in range(len(comps)):
+        for j in range(i + 1, len(comps)):
+            if minkowski_gap(comps[i], comps[j]) <= eps:
+                adj[i].add(j)
+                adj[j].add(i)
+
+    return adj, comps
+
+
+def surface_faces_of_component(comp, orig, nudge=1.05):
+    centers = comp.triangles_center
+    normals = comp.face_normals
+
+    test_out = orig.contains(centers + normals * nudge)
+    test_in = orig.contains(centers - normals * nudge)
+
+    surface_mask = test_in != test_out
+
+    return surface_mask
+
+
+def extract_surface_patches(comp,
+                            orig,
+                            nudge=1.05,
+                            normal_tol_deg=5.0,
+                            plane_tol=1e-3):
+    surface_mask = surface_faces_of_component(comp, orig, nudge=nudge)
+
+    face_normals = comp.face_normals
+    face_centers = comp.triangles_center
+    face_areas = comp.area_faces
+    face_d = np.einsum('ij,ij->i', face_normals, face_centers)
+    adjacency = comp.face_adjacency
+    cos_tol = np.cos(np.deg2rad(normal_tol_deg))
+    graph = defaultdict(list)
+
+    for f0, f1 in adjacency:
+        if not (surface_mask[f0] and surface_mask[f1]):
+            continue
+
+        n0 = face_normals[f0]
+        n1 = face_normals[f1]
+
+        if np.abs(np.dot(n0, n1)) < cos_tol:
+            continue
+
+        if np.abs(face_d[f0] - face_d[f1]) > plane_tol:
+            continue
+
+        graph[f0].append(f1)
+        graph[f1].append(f0)
+
+    surface_face_ids = np.where(surface_mask)[0]
+
+    visited = set()
+    patches = []
+
+    for id in surface_face_ids:
+        if id in visited:
+            continue
+
+        q = deque([id])
+        visited.add(id)
+        patch_faces = []
+
+        while q:
+            f = q.popleft()
+            patch_faces.append(f)
+
+            for nb in graph[f]:
+                if nb not in visited:
+                    visited.add(nb)
+                    q.append(nb)
+
+        patch_faces = np.array(patch_faces, dtype=int)
+        patch_area = face_areas[patch_faces].sum()
+        weights = face_areas[patch_faces]
+        patch_normal = (face_normals[patch_faces] * weights[:, None]).sum(axis=0)
+        norm = np.linalg.norm(patch_normal)
+        if norm > 0:
+            patch_normal = patch_normal / norm
+        else:
+            patch_normal = face_normals[patch_faces[0]]
+
+        patch_centroid = (face_centers[patch_faces] * weights[:, None]).sum(axis=0) / max(weights.sum(), 1e-12)
+        patch_d = np.dot(patch_normal, patch_centroid)
+        tri_vids = comp.faces[patch_faces].reshape(-1)
+        unique_vids = np.unique(tri_vids)
+        patch_vertices = comp.vertices[unique_vids]
+
+        patches.append({
+            "faces": patch_faces,
+            "normal": patch_normal,
+            "d": patch_d,
+            "area": patch_area,
+            "centroid": patch_centroid,
+            "vertex_ids": unique_vids,
+            "vertices": patch_vertices,
+        })
+
+    return patches
+
+
+def build_surface_patches_per_component(mesh,
+                                        orig,
+                                        nudge=1.05,
+                                        normal_tol_deg=5.0,
+                                        plane_tol=1e-3,
+                                        components=None):
+    comps = components if components is not None else mesh.split(only_watertight=False)
+    patches_per_component = []
+
+    for i, comp in enumerate(comps):
+        patches = extract_surface_patches(
+            comp,
+            orig,
+            nudge=nudge,
+            normal_tol_deg=normal_tol_deg,
+            plane_tol=plane_tol
+        )
+        patches_per_component.append(patches)
+        log.debug("component %d: %d surface patches", i, len(patches))
+
+    return comps, patches_per_component
+
+class MeshHierarchyBuilder:
+    def __init__(self,
+                 total_samples=64000,
+                 component_gap_eps=1e-5):
+        if total_samples <= 0:
+            raise ValueError("total_samples must be positive")
+        self.total_samples = int(total_samples)
+        self.component_gap_eps = component_gap_eps
+        self._last_components = None
+        self._last_coacd_mesh = None
+        self._last_orig_mesh = None
+
+    @property
+    def last_components(self):
+        return self._last_components
+
+    @property
+    def last_coacd_mesh(self):
+        return self._last_coacd_mesh
+
+    @property
+    def last_orig_mesh(self):
+        return self._last_orig_mesh
+
+    def build(self, coacd_mesh, orig_mesh=None):
+        self._last_coacd_mesh = coacd_mesh
+        self._last_orig_mesh = orig_mesh
+        adjacency, components = self._construct_adjacency_graph(
+            coacd_mesh, eps=self.component_gap_eps)
+        components, patches_per_component = self._build_surface_patches_per_component(
+            coacd_mesh,
+            orig_mesh if orig_mesh is not None else coacd_mesh,
+            components=components)
+        self._last_components = components
+        component_features = [self._component_aabb_features(comp) for comp in components]
+        flat_patches, component_to_patch_ids = self._flatten_patches(
+            components, patches_per_component)
+        log.info("Extracted %d surface patches across %d components",
+                 len(flat_patches), len(components))
+        if not flat_patches:
+            raise ValueError("No surface patches available to build hierarchy")
+
+        alignment_candidates = self._find_alignment_candidates(
+            adjacency,
+            component_features,
+            patches_per_component,
+            component_to_patch_ids)
+
+        patch_counts = self._allocate_samples(flat_patches)
+        data_level0 = self._sample_points_from_patches(flat_patches, patch_counts)
+        point_cluster = self._build_cluster_from_super_index(
+            data_level0.super_index, len(flat_patches))
+        data_level1 = self._build_patch_level(
+            flat_patches, component_to_patch_ids, point_cluster)
+        data_level2 = self._build_component_level_from_patches(
+            components, flat_patches, adjacency)
+        levels = [data_level0, data_level1, data_level2]
+        nag = NAG(levels, start_i_level=0)
+        metadata = getattr(nag, "metadata", None) or {}
+        metadata["alignment_candidates"] = alignment_candidates
+        nag.metadata = metadata
+        log.info("Identified %d alignment candidates", len(alignment_candidates))
+        return nag
+
+    def _construct_adjacency_graph(self, mesh, eps=None, components=None):
+        eps = self.component_gap_eps if eps is None else eps
+
+        def minkowski_gap(c1, c2):
+            bmin1, bmax1 = c1.bounds
+            bmin2, bmax2 = c2.bounds
+
+            dx = max(bmin2[0] - bmax1[0], bmin1[0] - bmax2[0], 0.0)
+            dy = max(bmin2[1] - bmax1[1], bmin1[1] - bmax2[1], 0.0)
+            dz = max(bmin2[2] - bmax1[2], bmin1[2] - bmax2[2], 0.0)
+            box_gap = float(np.sqrt(dx * dx + dy * dy + dz * dz))
+
+            if box_gap > eps:
+                return box_gap
+
+            max_samples = 64
+
+            centers1 = c1.triangles_center
+            centers2 = c2.triangles_center
+
+            if len(centers1) > max_samples:
+                idx1 = np.linspace(0, len(centers1) - 1, max_samples, dtype=int)
+                centers1 = centers1[idx1]
+            if len(centers2) > max_samples:
+                idx2 = np.linspace(0, len(centers2) - 1, max_samples, dtype=int)
+                centers2 = centers2[idx2]
+
+            if centers1.size == 0 or centers2.size == 0:
+                return box_gap
+
+            diff = centers1[:, None, :] - centers2[None, :, :]
+            norms = np.linalg.norm(diff, axis=2)
+            return float(np.min(norms)) if norms.size > 0 else box_gap
+
+        comps = components if components is not None else mesh.split(only_watertight=False)
+        log.info("%d components found", len(comps))
+
+        adj = {i: set() for i in range(len(comps))}
+
+        for i in range(len(comps)):
+            for j in range(i + 1, len(comps)):
+                if minkowski_gap(comps[i], comps[j]) <= eps:
+                    adj[i].add(j)
+                    adj[j].add(i)
+
+        return adj, comps
+
+    # def _surface_faces_of_component(self, comp, orig, nudge=1.05):
+    #     centers = comp.triangles_center
+    #     normals = comp.face_normals
+
+    #     test_out = orig.contains(centers + normals * nudge)
+    #     test_in = orig.contains(centers - normals * nudge)
+
+    #     return test_in != test_out
+
+    def surface_faces_of_component(comp, orig, tol):
+        centers = comp.triangles_center
+        closest, dist, _ = orig.nearest.on_surface(centers)
+        surface_mask = dist <= tol
+        return surface_mask, dist, closest
+    
+    def mesh_diag(mesh):
+        bmin, bmax = mesh.bounds
+        return float(np.linalg.norm(bmax - bmin))
+
+    def _extract_surface_patches(self,
+                                 comp,
+                                 orig,
+                                 nudge=1.05,
+                                 normal_tol_deg=5.0,
+                                 plane_tol=1e-3):
+        diag = self.mesh_diag(orig)
+        tol = 2e-3 * diag
+
+        surface_mask = self.surface_faces_of_component(comp, orig, tol=tol)
+
+        face_normals = comp.face_normals
+        face_centers = comp.triangles_center
+        face_areas = comp.area_faces
+        face_d = np.einsum('ij,ij->i', face_normals, face_centers)
+        adjacency = comp.face_adjacency
+        cos_tol = np.cos(np.deg2rad(normal_tol_deg))
+        graph = defaultdict(list)
+
+        for f0, f1 in adjacency:
+            if not (surface_mask[f0] and surface_mask[f1]):
+                continue
+
+            n0 = face_normals[f0]
+            n1 = face_normals[f1]
+
+            if np.abs(np.dot(n0, n1)) < cos_tol:
+                continue
+
+            if np.abs(face_d[f0] - face_d[f1]) > plane_tol:
+                continue
+
+            graph[f0].append(f1)
+            graph[f1].append(f0)
+
+        surface_face_ids = np.where(surface_mask)[0]
+        visited = set()
+        patches = []
+
+        for face_id in surface_face_ids:
+            if face_id in visited:
+                continue
+
+            q = deque([face_id])
+            visited.add(face_id)
+            patch_faces = []
+
+            while q:
+                f = q.popleft()
+                patch_faces.append(f)
+
+                for nb in graph[f]:
+                    if nb not in visited:
+                        visited.add(nb)
+                        q.append(nb)
+
+            patch_faces = np.array(patch_faces, dtype=int)
+            patch_area = face_areas[patch_faces].sum()
+            weights = face_areas[patch_faces]
+            patch_normal = (face_normals[patch_faces] * weights[:, None]).sum(axis=0)
+            norm = np.linalg.norm(patch_normal)
+            if norm > 0:
+                patch_normal = patch_normal / norm
+            else:
+                patch_normal = face_normals[patch_faces[0]]
+
+            patch_centroid = (face_centers[patch_faces] * weights[:, None]).sum(axis=0) / max(weights.sum(), 1e-12)
+            patch_d = np.dot(patch_normal, patch_centroid)
+
+            tri_vids = comp.faces[patch_faces].reshape(-1)
+            unique_vids = np.unique(tri_vids)
+            patch_vertices = comp.vertices[unique_vids]
+
+            patches.append({
+                "faces": patch_faces,
+                "normal": patch_normal,
+                "d": patch_d,
+                "area": patch_area,
+                "centroid": patch_centroid,
+                "vertex_ids": unique_vids,
+                "vertices": patch_vertices,
+            })
+
+        return patches
+
+    def _build_surface_patches_per_component(self,
+                                             mesh,
+                                             orig,
+                                             nudge=1.05,
+                                             normal_tol_deg=5.0,
+                                             plane_tol=1e-3,
+                                             components=None):
+        comps = components if components is not None else mesh.split(only_watertight=False)
+        patches_per_component = []
+
+        for i, comp in enumerate(comps):
+            patches = self._extract_surface_patches(
+                comp,
+                orig,
+                nudge=nudge,
+                normal_tol_deg=normal_tol_deg,
+                plane_tol=plane_tol
+            )
+            patches_per_component.append(patches)
+            log.debug("component %d: %d surface patches", i, len(patches))
+
+        return comps, patches_per_component
+
+    @staticmethod
+    def _component_aabb_features(comp):
+        bmin, bmax = comp.bounds
+        ext = bmax - bmin
+        return {
+            'bmin': bmin,
+            'bmax': bmax,
+            'extents': ext,
+            'center': 0.5 * (bmin + bmax),
+        }
+
+    @staticmethod
+    def _dominant_axis_from_normal(normal):
+        return int(np.argmax(np.abs(normal)))
+
+    @staticmethod
+    def _plane_overlap(a0, a1, b0, b1):
+        inter = max(0.0, min(a1, b1) - max(a0, b0))
+        la = max(a1 - a0, 1e-12)
+        lb = max(b1 - b0, 1e-12)
+        return inter / min(la, lb)
+
+    @staticmethod
+    def _compare_extents(a, b, eps=1e-12):
+        return min(a, b) / max(a, b, eps)
+
+    @classmethod
+    def _compare_comp_bounding_boxes(cls, feat_i, feat_j, axis):
+        bmin_i, bmax_i, ext_i = feat_i["bmin"], feat_i["bmax"], feat_i["extents"]
+        bmin_j, bmax_j, ext_j = feat_j["bmin"], feat_j["bmax"], feat_j["extents"]
+
+        remaining = [0, 1, 2]
+        remaining.remove(axis)
+        a1, a2 = remaining
+
+        size_match_1 = cls._compare_extents(ext_i[a1], ext_j[a1])
+        size_match_2 = cls._compare_extents(ext_i[a2], ext_j[a2])
+
+        overlap_1 = cls._plane_overlap(bmin_i[a1], bmax_i[a1], bmin_j[a1], bmax_j[a1])
+        overlap_2 = cls._plane_overlap(bmin_i[a2], bmax_i[a2], bmin_j[a2], bmax_j[a2])
+
+        if bmax_i[axis] < bmin_j[axis]:
+            axis_gap = bmin_j[axis] - bmax_i[axis]
+        elif bmax_j[axis] < bmin_i[axis]:
+            axis_gap = bmin_i[axis] - bmax_j[axis]
+        else:
+            axis_gap = 0.0
+
+        return {
+            "axis": axis,
+            "size_match": min(size_match_1, size_match_2),
+            "size_match_axes": (size_match_1, size_match_2),
+            "overlap": min(overlap_1, overlap_2),
+            "overlap_axes": (overlap_1, overlap_2),
+            "axis_gap": axis_gap,
+        }
+
+    @classmethod
+    def patch_pair_alignment_score(cls, comp_feat_i, comp_feat_j, patch_i, patch_j,
+                                   normal_cos_thresh=0.95,
+                                   size_thresh=0.85,
+                                   overlap_thresh=0.8,
+                                   gap_thresh=1e-3):
+        n1 = patch_i["normal"]
+        n2 = patch_j["normal"]
+
+        ndot = abs(np.dot(n1, n2))
+        if ndot < normal_cos_thresh:
+            return None
+
+        axis_i = cls._dominant_axis_from_normal(n1)
+        axis_j = cls._dominant_axis_from_normal(n2)
+        if axis_i != axis_j:
+            return None
+
+        box_cmp = cls._compare_comp_bounding_boxes(comp_feat_i, comp_feat_j, axis_i)
+
+        if box_cmp["size_match"] < size_thresh:
+            return None
+        if box_cmp["overlap"] < overlap_thresh:
+            return None
+        if box_cmp["axis_gap"] > gap_thresh:
+            return None
+
+        score = (
+            0.25 * ndot +
+            0.25 * box_cmp["size_match"] +
+            0.25 * box_cmp["overlap"] +
+            0.25 * (1.0 / (1.0 + box_cmp["axis_gap"]))
+        )
+
+        return {
+            "score": score,
+            "axis": axis_i,
+            "normal_agreement": ndot,
+            **box_cmp
+        }
+
+    def _find_alignment_candidates(self,
+                                   adjacency,
+                                   component_features,
+                                   patches_per_component,
+                                   component_to_patch_ids,
+                                   gap_thresh=1e-2):
+        candidates = []
+        patch_global_lookup = [
+            component_to_patch_ids[i][:len(patches_per_component[i])]
+            for i in range(len(component_to_patch_ids))
+        ]
+
+        for i, neighbors in adjacency.items():
+            patches_i = patches_per_component[i]
+            if not patches_i:
+                continue
+            for j in sorted(neighbors):
+                if j <= i:
+                    continue
+                patches_j = patches_per_component[j]
+                if not patches_j:
+                    continue
+
+                best = None
+                best_idx = (-1, -1)
+                for local_i, patch_i in enumerate(patches_i):
+                    for local_j, patch_j in enumerate(patches_j):
+                        score = self.patch_pair_alignment_score(
+                            component_features[i],
+                            component_features[j],
+                            patch_i,
+                            patch_j,
+                            gap_thresh=gap_thresh)
+                        if score is None:
+                            continue
+                        if best is None or score["score"] > best["score"]:
+                            best = score
+                            best_idx = (local_i, local_j)
+
+                if best is None:
+                    continue
+
+                patch_global_i = None
+                patch_global_j = None
+                if 0 <= best_idx[0] < len(patch_global_lookup[i]):
+                    patch_global_i = int(patch_global_lookup[i][best_idx[0]])
+                if 0 <= best_idx[1] < len(patch_global_lookup[j]):
+                    patch_global_j = int(patch_global_lookup[j][best_idx[1]])
+
+                candidate = {
+                    "components": (i, j),
+                    "patch_local_indices": best_idx,
+                    "patch_global_indices": (patch_global_i, patch_global_j),
+                    "score": float(best["score"]),
+                    "axis": int(best["axis"]),
+                    "axis_gap": float(best["axis_gap"]),
+                    "size_match": float(best["size_match"]),
+                    "overlap": float(best["overlap"]),
+                    "normal_agreement": float(best["normal_agreement"]),
+                    "size_match_axes": tuple(float(v) for v in best["size_match_axes"]),
+                    "overlap_axes": tuple(float(v) for v in best["overlap_axes"]),
+                }
+                candidates.append(candidate)
+                log.info(
+                    "Alignment candidate (%d, %d): score=%.4f axis=%d gap=%.4g",
+                    i,
+                    j,
+                    candidate["score"],
+                    candidate["axis"],
+                    candidate["axis_gap"],
+                )
+
+        candidates.sort(key=lambda item: item["score"], reverse=True)
+        return candidates
+
+    @staticmethod
+    def _color_mesh(mesh, color):
+        result = mesh.copy()
+        colors = np.tile(np.array(color, dtype=np.uint8), (len(result.faces), 1))
+        result.visual.face_colors = colors
+        return result
+
+    @classmethod
+    def show_merge_candidate(cls, all_comps, candidate_ids, whole_mesh=None):
+        vis = []
+
+        if whole_mesh is not None:
+            base = whole_mesh.copy()
+            base.visual.face_colors = np.tile(
+                np.array([180, 180, 180, 80], dtype=np.uint8),
+                (len(base.faces), 1)
+            )
+            vis.append(base)
+
+        palette = [
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            [0, 255, 0, 255],
+            [255, 255, 0, 255],
+            [255, 0, 255, 255],
+            [0, 255, 255, 255],
+        ]
+
+        for k, cid in enumerate(candidate_ids):
+            comp = cls._color_mesh(all_comps[cid], palette[k % len(palette)])
+            vis.append(comp)
+
+        scene = trimesh.Scene(vis)
+        scene.show()
+
+    @staticmethod
+    def _parse_vector(text, fallback=None):
+        if text is None:
+            return np.array(fallback if fallback is not None else [0.0, 0.0, 0.0], dtype=float)
+        vals = [float(v) for v in text.strip().split()]
+        if len(vals) == 0:
+            return np.array(fallback if fallback is not None else [0.0, 0.0, 0.0], dtype=float)
+        if len(vals) != 3:
+            raise ValueError(f"Expected 3 values, got {vals}")
+        return np.array(vals, dtype=float)
+
+    @classmethod
+    def load_object_mesh_from_urdf(cls, object_dir, use_collision=False, process=False):
+        object_dir = Path(object_dir)
+        urdf_path = object_dir / "mobility.urdf"
+        if not urdf_path.exists():
+            raise FileNotFoundError(f"URDF file not found at {urdf_path}")
+
+        tree = ET.parse(urdf_path)
+        root = tree.getroot()
+
+        meshes = []
+        metadata = []
+        face_offset = 0
+
+        def _load_mesh(mesh_tag, origin_tag, link_name, geom_name):
+            nonlocal face_offset
+            filename = mesh_tag.attrib.get("filename")
+            if filename is None:
+                return
+            mesh_path = object_dir / filename
+            if not mesh_path.exists():
+                log.warning("Mesh file %s referenced from URDF is missing", mesh_path)
+                return
+            raw = trimesh.load_mesh(mesh_path, process=process)
+            if isinstance(raw, trimesh.Scene):
+                raw = trimesh.util.concatenate(tuple(raw.geometry.values()))
+            elif isinstance(raw, list):
+                raw = trimesh.util.concatenate(raw)
+            mesh = raw.copy()
+            xyz = cls._parse_vector(origin_tag.attrib.get("xyz") if origin_tag is not None else None)
+            rpy = cls._parse_vector(origin_tag.attrib.get("rpy") if origin_tag is not None else None)
+            transform = euler_matrix(rpy[0], rpy[1], rpy[2], axes='sxyz')
+            transform[:3, 3] = xyz
+            scale = mesh_tag.attrib.get("scale")
+            if scale is not None:
+                scale_vals = cls._parse_vector(scale)
+                scale_mat = np.eye(4)
+                scale_mat[0, 0], scale_mat[1, 1], scale_mat[2, 2] = scale_vals
+                transform = transform @ scale_mat
+            mesh.apply_transform(transform)
+            meshes.append(mesh)
+            metadata.append({
+                "link": link_name,
+                "geom_name": geom_name,
+                "mesh_path": str(mesh_path),
+                "face_offset": face_offset,
+                "face_count": len(mesh.faces),
+            })
+            face_offset += len(mesh.faces)
+
+        for link in root.findall('link'):
+            link_name = link.attrib.get('name', '')
+            tag_name = 'collision' if use_collision else 'visual'
+            nodes = link.findall(tag_name)
+            if not nodes and not use_collision:
+                nodes = link.findall('collision')
+            for node in nodes:
+                geometry = node.find('geometry')
+                if geometry is None:
+                    continue
+                mesh_tag = geometry.find('mesh')
+                if mesh_tag is None:
+                    continue
+                origin = node.find('origin')
+                geom_name = node.attrib.get('name', f"{tag_name}-{link_name}")
+                _load_mesh(mesh_tag, origin, link_name, geom_name)
+
+        if not meshes:
+            raise RuntimeError(f"No meshes could be reconstructed from {urdf_path}")
+
+        combined = trimesh.util.concatenate(meshes)
+        return combined, metadata
+
+    @staticmethod
+    def _build_cluster_from_super_index(super_index, num_super_nodes):
+        super_index = torch.as_tensor(super_index, dtype=torch.long)
+        pointer = torch.zeros(num_super_nodes + 1, dtype=torch.long)
+        if super_index.numel() == 0:
+            points = torch.empty(0, dtype=torch.long)
+        else:
+            order = torch.argsort(super_index)
+            sorted_super = super_index[order]
+            counts = torch.bincount(sorted_super, minlength=num_super_nodes)
+            pointer[1:] = torch.cumsum(counts, dim=0)
+            points = order
+        return Cluster(pointer, points)
+
+    @staticmethod
+    def _adjacency_to_edge_index(adj, num_nodes):
+        edges = []
+        for i, neigh in adj.items():
+            for j in neigh:
+                edges.append((i, j))
+        if not edges:
+            return torch.empty((2, 0), dtype=torch.long)
+        edge_index = torch.as_tensor(edges, dtype=torch.long).T
+        return edge_index
+
+    @classmethod
+    def run_coacd_pipeline(cls, object_dir: Path, coacd_kwargs: dict, verbose: bool) -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
+        try:
+            from coacd_partnet import (
+                CoACDPreparationError,
+                CoACDRunError,
+                generate_coacd_hulls,
+            )
+
+            try:
+                full_mesh, hull_meshes, _ = generate_coacd_hulls(
+                    object_dir, coacd_kwargs, verbose=verbose)
+            except CoACDPreparationError as exc:
+                raise RuntimeError(f"Failed to prepare object meshes: {exc}") from exc
+            except CoACDRunError as exc:
+                raise RuntimeError(f"CoACD failed for {object_dir}: {exc}") from exc
+
+            combined = trimesh.util.concatenate(hull_meshes)
+            return full_mesh, combined
+
+        except ImportError:
+            from coacd_partnet import process_object
+
+            output_root = object_dir.parents[2] / "coacd_out" \
+                if len(object_dir.parents) >= 3 else object_dir.parent / "coacd_out"
+            output_root.mkdir(parents=True, exist_ok=True)
+
+            ok = process_object(object_dir, output_root, coacd_kwargs)
+            if not ok:
+                raise RuntimeError(f"CoACD processing failed for {object_dir}")
+
+            glb_path = output_root / object_dir.name / "coacd_hulls.glb"
+            if not glb_path.exists():
+                raise RuntimeError(f"Expected CoACD output not found: {glb_path}")
+
+            full_mesh, _ = cls.load_object_mesh_from_urdf(object_dir)
+            combined = trimesh.load_mesh(str(glb_path), process=False)
+            return full_mesh, combined
+
+    def _flatten_patches(self, components, patches_per_component):
+        if len(components) != len(patches_per_component):
+            raise ValueError("Components and patch lists must align")
+
+        flat = []
+        component_to_patch_ids = [[] for _ in range(len(components))]
+
+        for cid, (comp, comp_patches) in enumerate(zip(components, patches_per_component)):
+            entries = comp_patches if comp_patches else [self._make_fallback_patch(comp)]
+            for patch in entries:
+                mesh = self._patch_to_mesh(comp, patch)
+                if mesh.faces.shape[0] == 0:
+                    mesh = comp
+                centroid = patch.get("centroid", comp.center_mass)
+                normal = patch.get("normal")
+                if normal is None:
+                    normals = mesh.face_normals
+                    normal = normals.mean(axis=0) if normals.size else np.array([0.0, 0.0, 1.0])
+                normal = np.asarray(normal, dtype=float)
+                norm = np.linalg.norm(normal)
+                if norm > 0:
+                    normal = normal / norm
+                area = float(max(patch.get("area", mesh.area), 1e-8))
+                flat.append({
+                    "component_id": cid,
+                    "mesh": mesh,
+                    "centroid": np.asarray(centroid, dtype=float),
+                    "normal": normal,
+                    "area": area,
+                })
+                component_to_patch_ids[cid].append(len(flat) - 1)
+
+        return flat, component_to_patch_ids
+
+    @staticmethod
+    def _make_fallback_patch(component):
+        return {
+            "faces": None,
+            "centroid": component.center_mass,
+            "normal": None,
+            "area": component.area,
+        }
+
+    @staticmethod
+    def _patch_to_mesh(component, patch):
+        faces = patch.get("faces")
+        if faces is None:
+            return component
+        faces = np.asarray(faces, dtype=int)
+        if faces.size == 0:
+            return component
+        return component.submesh([faces], append=True, repair=False)
+
+    def _allocate_samples(self, patches):
+        areas = np.array([p["area"] for p in patches], dtype=float)
+        total_area = float(areas.sum())
+        if total_area <= 0:
+            weights = np.full_like(areas, 1.0 / len(patches))
+        else:
+            weights = areas / total_area
+        expected = weights * self.total_samples
+        counts = np.floor(expected).astype(int)
+        remainder = self.total_samples - counts.sum()
+        if remainder > 0:
+            order = np.argsort(expected - counts)[::-1]
+            for idx in order[:remainder]:
+                counts[idx] += 1
+        elif remainder < 0:
+            order = np.argsort(counts - expected)[::-1]
+            for idx in order:
+                if remainder == 0:
+                    break
+                if counts[idx] == 0:
+                    continue
+                counts[idx] -= 1
+                remainder += 1
+        return counts
+
+    def _sample_points_from_patches(self, patches, counts):
+        pts_list = []
+        normals_list = []
+        patch_ids = []
+        component_labels = []
+        for pid, (patch, num) in enumerate(zip(patches, counts)):
+            if num <= 0:
+                continue
+            mesh = patch["mesh"]
+            samples, face_idx = trimesh.sample.sample_surface(mesh, int(num))
+            pts_list.append(samples)
+            normals = mesh.face_normals[face_idx]
+            normals_list.append(normals)
+            patch_ids.append(np.full(int(num), pid, dtype=np.int64))
+            component_labels.append(
+                np.full(int(num), patch["component_id"], dtype=np.int64))
+        if not pts_list:
+            raise ValueError("Failed to sample any points from patches")
+        points = np.concatenate(pts_list, axis=0)
+        normals = np.concatenate(normals_list, axis=0)
+        patch_super_index = np.concatenate(patch_ids, axis=0)
+        component_index = np.concatenate(component_labels, axis=0)
+        data = Data(
+            pos=torch.from_numpy(points).float(),
+            normal=torch.from_numpy(normals).float(),
+            y=torch.from_numpy(component_index).long(),
+            component_index=torch.from_numpy(component_index).long(),
+            patch_index=torch.from_numpy(patch_super_index).long(),
+            super_index=torch.from_numpy(patch_super_index).long())
+        return data
+
+    def _build_patch_level(self, patches, component_to_patch_ids, cluster):
+        centers = torch.from_numpy(
+            np.stack([p["centroid"] for p in patches], axis=0)).float()
+        normals = torch.from_numpy(
+            np.stack([p["normal"] for p in patches], axis=0)).float()
+        areas = torch.from_numpy(
+            np.array([p["area"] for p in patches], dtype=np.float32))
+        component_index = torch.tensor(
+            [p["component_id"] for p in patches], dtype=torch.long)
+        edge_index = self._build_patch_edge_index(component_to_patch_ids, len(patches))
+        data = Data(
+            pos=centers,
+            normal=normals,
+            area=areas,
+            component_index=component_index,
+            super_index=component_index,
+            sub=cluster,
+            edge_index=edge_index)
+        return data
+
+    def _build_component_level_from_patches(self, components, patches, adjacency):
+        centers = torch.from_numpy(np.vstack([c.center_mass for c in components])).float()
+        node_size = torch.tensor([len(c.vertices) for c in components], dtype=torch.long)
+        patch_component_ids = torch.tensor(
+            [p["component_id"] for p in patches], dtype=torch.long)
+        cluster = self._build_cluster_from_super_index(patch_component_ids, len(components))
+        edge_index = self._adjacency_to_edge_index(adjacency, len(components))
+        data = Data(
+            pos=centers,
+            node_size=node_size,
+            sub=cluster,
+            edge_index=edge_index)
+        return data
+
+    @staticmethod
+    def _build_patch_edge_index(component_to_patch_ids, num_patches):
+        edges = []
+        for patch_ids in component_to_patch_ids:
+            if len(patch_ids) < 2:
+                continue
+            for i in range(len(patch_ids)):
+                for j in range(i + 1, len(patch_ids)):
+                    a = patch_ids[i]
+                    b = patch_ids[j]
+                    edges.append((a, b))
+                    edges.append((b, a))
+        if not edges:
+            return torch.empty((2, 0), dtype=torch.long)
+        return torch.tensor(edges, dtype=torch.long).t()

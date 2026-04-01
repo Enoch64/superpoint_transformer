@@ -261,30 +261,45 @@ class BaseDataModule(LightningDataModule):
                     f"{_SUBMISSION_CONFLICTS}")
 
     def train_dataloader(self) -> DataLoader:
+        # persistent_workers requires num_workers > 0
+        persistent_workers = (
+            self.hparams.dataloader.persistent_workers
+            if self.hparams.dataloader.num_workers > 0 else False
+        )
         return DataLoader(
             dataset=self.train_dataset,
             batch_size=self.hparams.dataloader.batch_size,
             num_workers=self.hparams.dataloader.num_workers,
             pin_memory=self.hparams.dataloader.pin_memory,
-            persistent_workers=self.hparams.dataloader.persistent_workers,
+            persistent_workers=persistent_workers,
             shuffle=True)
 
     def val_dataloader(self) -> DataLoader:
+        # persistent_workers requires num_workers > 0
+        persistent_workers = (
+            self.hparams.dataloader.persistent_workers
+            if self.hparams.dataloader.num_workers > 0 else False
+        )
         return DataLoader(
             dataset=self.val_dataset,
             batch_size=self.hparams.dataloader.batch_size,
             num_workers=self.hparams.dataloader.num_workers,
             pin_memory=self.hparams.dataloader.pin_memory,
-            persistent_workers=self.hparams.dataloader.persistent_workers,
+            persistent_workers=persistent_workers,
             shuffle=False)
 
     def test_dataloader(self) -> DataLoader:
+        # persistent_workers requires num_workers > 0
+        persistent_workers = (
+            self.hparams.dataloader.persistent_workers
+            if self.hparams.dataloader.num_workers > 0 else False
+        )
         return DataLoader(
             dataset=self.test_dataset,
             batch_size=self.hparams.dataloader.batch_size,
             num_workers=self.hparams.dataloader.num_workers,
             pin_memory=self.hparams.dataloader.pin_memory,
-            persistent_workers=self.hparams.dataloader.persistent_workers,
+            persistent_workers=persistent_workers,
             shuffle=False)
 
     def predict_dataloader(self) -> DataLoader:

@@ -196,7 +196,7 @@ class NAG(TensorHolderMixIn):
             `to_flat_tensor` utility function
         :param flat_dict: Dict
             Dictionary holding metadata for reconstructing the object
-            from `tensors_dict`
+            from `tensors_dict` 
         """
         # Load all the items stored in the flat_dict, assuming these
         # relate to the object at hand

@@ -1,5 +1,6 @@
 import re
 import math
+import warnings
 import torch
 from torch_geometric.nn.pool import voxel_grid
 from torch_geometric.utils import k_hop_subgraph, to_undirected
@@ -43,6 +44,9 @@ __all__ = [
     'RestrictSize',
     'NAGRestrictSize',
     'QuantizePointCoordinates']
+
+
+_BIN_EXPANSION_WARNINGS = set()
 
 
 class Shuffle(Transform):
@@ -447,8 +451,20 @@ def _group_data(
 
         # For keys requiring a voting scheme or a histogram
         if key in _VOTING_KEYS or key in bins.keys():
-            voting = key not in bins.keys()
-            n_bins = item.max() + 1 if voting else bins[key]
+            voting = key not in bins
+            item_max = int(item.max().item()) if item.numel() > 0 else -1
+            required_bins = max(item_max + 1, 1)
+            if voting:
+                n_bins = required_bins
+            else:
+                configured_bins = bins[key]
+                if required_bins > configured_bins and key not in _BIN_EXPANSION_WARNINGS:
+                    warnings.warn(
+                        f"Histogram bins for '{key}' increased from {configured_bins} to {required_bins} "
+                        f"because observed labels exceeded the configured range.",
+                        RuntimeWarning)
+                    _BIN_EXPANSION_WARNINGS.add(key)
+                n_bins = max(configured_bins, required_bins)
             hist = atomic_to_histogram(item, cluster, n_bins=n_bins)
             data[key] = hist.argmax(dim=-1) if voting else hist
 

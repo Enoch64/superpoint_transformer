@@ -69,6 +69,10 @@ prepare_only_test: False
 # default avoids unnecessary I/O disk operations and saves RAM
 load_full_res_idx: False
 
+# Enable motion-aware handcrafted features (only effective for datasets
+# that expose motion_arrow_* tensors, e.g., PartNetMobility)
+enable_motion_features: True
+
 # GPU memory
 # The following parameters are not the only ones affecting GPU memory.
 # Several strategies can be deployed to mitigate memory impact, from
@@ -125,6 +129,9 @@ pre_transform:
         k_step: ${datamodule.knn_step}
         k_min_search: ${datamodule.knn_min_search}
         overwrite: ${datamodule.point_hf_overwrite}
+    - transform: MotionArrowPointFeatures
+      params:
+        enabled: ${datamodule.enable_motion_features}
     - transform: GroundElevation
       params:
         model: 'ransac'

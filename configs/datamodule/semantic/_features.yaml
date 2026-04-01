@@ -68,9 +68,9 @@ obj_key: ['obj']  # key used to store instance labels, for points and segments a
 point_hf_overwrite: True  # whether to overwrite the point features with the computed ones during preprocessing
 point_full_res_key: ['sub']  # key used to store indices of full-resolution points in each for voxel
 point_save_keys: null  # level-0 keys to save on disk after preprocessing, 'null' to save all
-point_no_save_keys: ['edge_index', 'edge_attr', 'neighbor_index', 'neighbor_distance', 'node_size', 'grid_size', 'coords']  # level-0 keys to NOT save on disk after preprocessing
+point_no_save_keys: ['edge_index', 'edge_attr', 'neighbor_index', 'neighbor_distance', 'node_size', 'grid_size', 'coords', 'cloud_id', 'coacd_mesh_path']  # level-0 keys to NOT save on disk after preprocessing
 segment_save_keys: null  # level-1+ keys to save on disk after preprocessing, 'null' to save all
-point_basic_load_keys: ['pos', 'pos_offset', 'y', 'obj', 'super_index',]  # needed point attributes, other than features
+point_basic_load_keys: ['pos', 'pos_offset', 'y', 'obj', 'super_index', 'cloud_id_int', 'is_val']  # needed point attributes, other than features
 segment_basic_load_keys: ['pos', 'y', 'super_index', 'sub', 'edge_index', 'edge_attr',]  # needed segment attributes, other than features
 point_load_keys: ${eval:'list(set(${datamodule.point_basic_load_keys} + ${datamodule.obj_key} * ${datamodule.instance} + ${datamodule.point_hf} + ${datamodule.post_cnn_point_hf} + ${datamodule.extra_point_hf} + ${datamodule.point_full_res_key} * ${datamodule.load_full_res_idx}))'}  # level-0 keys to load from disk after preprocessing, 'null' to load all
 segment_load_keys: ${eval:'list(set( ${datamodule.segment_basic_load_keys} + ${datamodule.obj_key} * ${datamodule.instance} + ${datamodule.segment_hf} + ${datamodule.extra_segment_hf} ))'}  # level-1+ keys to load from disk after preprocessing, 'null' to load all
@@ -100,6 +100,11 @@ feat_size:
     elevation: 1
     size: 1
     intensity: 1
+    motion_arrow_min_dist: 1
+    motion_arrow_proj: 1
+    motion_arrow_clamped_proj: 1
+    motion_arrow_in_bounds: 1
+    motion_arrow_joint_code: 1
 
     log_pos: 3
     log_pos_room: 3
@@ -137,6 +142,11 @@ feat_size:
     mean_elevation: 1
     mean_size: 1
     mean_intensity: 1
+    mean_motion_arrow_min_dist: 1
+    mean_motion_arrow_proj: 1
+    mean_motion_arrow_clamped_proj: 1
+    mean_motion_arrow_in_bounds: 1
+    mean_motion_arrow_joint_code: 1
 
     std_pos: 3
     std_pos_room: 3
@@ -156,6 +166,11 @@ feat_size:
     std_elevation: 1
     std_size: 1
     std_intensity: 1
+    std_motion_arrow_min_dist: 1
+    std_motion_arrow_proj: 1
+    std_motion_arrow_clamped_proj: 1
+    std_motion_arrow_in_bounds: 1
+    std_motion_arrow_joint_code: 1
 
     mean_off: 3
     std_off: 3

@@ -18,6 +18,13 @@ log = logging.getLogger(__name__)
 __all__ = ['PartNetMobility']
 
 
+MOTION_JOINT_TYPE_TO_CODE = {
+    'hinge': 0,
+    'slider': 1,
+    'prismatic': 2,
+}
+
+
 ########################################################################
 #                          Label Mapping Utils                         #
 ########################################################################
@@ -231,6 +238,38 @@ def read_labels_file(labels_file: str) -> np.ndarray:
     return labels
 
 
+def _iter_mobility_nodes(node):
+    if isinstance(node, list):
+        for child in node:
+            yield from _iter_mobility_nodes(child)
+        return
+    if not isinstance(node, dict):
+        return
+    yield node
+    for child in node.get('children', []):
+        yield from _iter_mobility_nodes(child)
+
+
+def _extract_motion_entries(mobility_data):
+    entries = []
+    for node in _iter_mobility_nodes(mobility_data):
+        joint_type = node.get('joint')
+        axis = node.get('jointData', {}).get('axis')
+        if axis is None:
+            continue
+        parts = [p.get('id') for p in node.get('parts', []) if 'id' in p]
+        if not parts:
+            continue
+        entries.append({
+            'id': node.get('id'),
+            'joint': joint_type,
+            'origin': axis.get('origin'),
+            'direction': axis.get('direction'),
+            'parts': parts,
+        })
+    return entries
+
+
 ########################################################################
 #                          PartNetMobility Dataset                     #
 ########################################################################
@@ -283,6 +322,11 @@ class PartNetMobility(BaseDataset):
         label_mapping_file: Optional[str] = None,
         create_label_mapping: bool = True,
         top_k_classes: Optional[int] = None,
+        coacd_output_dir: Optional[str] = None,
+        coacd_mesh_filename: str = 'coacd_hulls.glb',
+        coacd_only: bool = False,
+        max_clouds: Optional[int] = None,
+        restrict_cloud_ids: Optional[List[str]] = None,
         **kwargs
     ):
         self.label_mapping_file = label_mapping_file
@@ -291,19 +335,52 @@ class PartNetMobility(BaseDataset):
         self._label_mapping = None
         self._class_names = None
         self._top_k_names: Optional[set] = None
+        self.coacd_output_dir = coacd_output_dir
+        self.coacd_mesh_filename = coacd_mesh_filename
+        self.coacd_only = coacd_only
+        self.max_clouds = max_clouds
+        self.restrict_cloud_ids = set(map(str, restrict_cloud_ids)) \
+            if restrict_cloud_ids is not None else None
+        self._motion_cache: Dict[str, List[Dict]] = {}
+        self._filtered_cloud_ids: Optional[List[str]] = None
+        raw_dir = osp.join(root, 'raw')
         # Store root before super().__init__ so all_base_cloud_ids can
         # compute raw_dir during check_cloud_ids(), which is called
         # before PyG's __init__ sets self.root.
         self._data_root = root
         # Build/load top-k mapping eagerly so it is available during
         # all_base_cloud_ids (called inside super().__init__).
-        if top_k_classes is not None:
-            raw_dir = osp.join(root, 'raw')
-            if osp.exists(raw_dir):
-                mapping, self._top_k_names = _build_top_k_label_mapping(
-                    top_k_classes, raw_dir)
-                self._label_mapping = mapping
-        super().__init__(root, *args, **kwargs)
+        if top_k_classes is not None and osp.exists(raw_dir):
+            mapping, self._top_k_names = _build_top_k_label_mapping(
+                top_k_classes, raw_dir)
+            self._label_mapping = mapping
+
+        self._filtered_cloud_ids = self._collect_filtered_cloud_ids(raw_dir)
+        num_clouds = len(self._filtered_cloud_ids)
+        val_mixed = kwargs.pop('val_mixed_in_train', False)
+        test_mixed = kwargs.pop('test_mixed_in_val', False)
+        forced_flags = []
+        if num_clouds == 1 and not val_mixed:
+            val_mixed = True
+            forced_flags.append('val_mixed_in_train')
+        if 0 < num_clouds <= 2 and not test_mixed:
+            test_mixed = True
+            forced_flags.append('test_mixed_in_val')
+        if forced_flags:
+            log.warning(
+                "Only %d PartNetMobility cloud(s) available after filtering (%s). "
+                "Forcing %s=True so stage splits can reuse IDs.",
+                num_clouds,
+                ', '.join(self._filtered_cloud_ids),
+                ', '.join(forced_flags),
+            )
+
+        super().__init__(
+            root,
+            *args,
+            val_mixed_in_train=val_mixed,
+            test_mixed_in_val=test_mixed,
+            **kwargs)
 
     @property
     def data_subdir_name(self) -> str:
@@ -444,6 +521,66 @@ class PartNetMobility(BaseDataset):
         # Append a grey color for the void class (index num_classes)
         colors.append([128, 128, 128])
         return colors
+
+    def _collect_filtered_cloud_ids(self, raw_dir: str) -> List[str]:
+        """Scan raw_dir, apply filters, and cache resulting cloud IDs."""
+        if not osp.exists(raw_dir):
+            log.warning(f"Raw directory not found: {raw_dir}")
+            return []
+
+        cloud_ids = []
+        for item in sorted(os.listdir(raw_dir)):
+            item_path = osp.join(raw_dir, item)
+            if not osp.isdir(item_path):
+                continue
+            sample_dir = osp.join(item_path, 'point_sample')
+            points_file = osp.join(
+                sample_dir, 'sample-points-all-pts-nor-rgba-10000.txt')
+            labels_file = osp.join(
+                sample_dir, 'sample-points-all-label-10000.txt')
+            if osp.exists(points_file) and osp.exists(labels_file):
+                cloud_ids.append(item)
+
+        if self._top_k_names:
+            cloud_ids = [
+                c for c in cloud_ids
+                if _object_has_any_class(osp.join(raw_dir, c), self._top_k_names)
+            ]
+            log.info(
+                f"top_k_classes={self.top_k_classes}: "
+                f"{len(cloud_ids)} object(s) retained after filtering.")
+
+        if self.restrict_cloud_ids is not None:
+            cloud_ids = [c for c in cloud_ids if c in self.restrict_cloud_ids]
+            log.info(
+                "restrict_cloud_ids: %d object(s) retained",
+                len(cloud_ids))
+
+        if self.coacd_only and self.coacd_output_dir:
+            cloud_ids = [
+                c for c in cloud_ids
+                if osp.exists(osp.join(
+                    self.coacd_output_dir,
+                    c,
+                    self.coacd_mesh_filename))]
+            log.info(
+                "coacd_only=True: %d object(s) retained with CoACD mesh",
+                len(cloud_ids))
+
+        if self.max_clouds is not None:
+            cloud_ids = cloud_ids[:max(0, int(self.max_clouds))]
+            log.info(
+                "max_clouds=%s: %d object(s) retained",
+                self.max_clouds,
+                len(cloud_ids))
+
+        return cloud_ids
+
+    def _ensure_filtered_cloud_ids(self) -> List[str]:
+        if self._filtered_cloud_ids is None:
+            raw_dir = osp.join(self._data_root, 'raw')
+            self._filtered_cloud_ids = self._collect_filtered_cloud_ids(raw_dir)
+        return self._filtered_cloud_ids
     
     @property
     def all_base_cloud_ids(self) -> dict:
@@ -464,34 +601,7 @@ class PartNetMobility(BaseDataset):
         # all_base_cloud_ids may be called before PyG sets self.root
         # (during BaseDataset.__init__ → check_cloud_ids()), so we
         # derive raw_dir from the stored _data_root instead.
-        raw_dir = osp.join(self._data_root, 'raw')
-        if not osp.exists(raw_dir):
-            log.warning(f"Raw directory not found: {raw_dir}")
-            return {'train': [], 'val': [], 'test': []}
-
-        cloud_ids = []
-        for item in sorted(os.listdir(raw_dir)):
-            item_path = osp.join(raw_dir, item)
-            if not osp.isdir(item_path):
-                continue
-            sample_dir = osp.join(item_path, 'point_sample')
-            points_file = osp.join(
-                sample_dir, 'sample-points-all-pts-nor-rgba-10000.txt')
-            labels_file = osp.join(
-                sample_dir, 'sample-points-all-label-10000.txt')
-            if osp.exists(points_file) and osp.exists(labels_file):
-                cloud_ids.append(item)
-
-        # Filter to objects containing at least one top-k class
-        if self._top_k_names:
-            cloud_ids = [
-                c for c in cloud_ids
-                if _object_has_any_class(osp.join(raw_dir, c), self._top_k_names)
-            ]
-            log.info(
-                f"top_k_classes={self.top_k_classes}: "
-                f"{len(cloud_ids)} object(s) retained after filtering.")
-
+        cloud_ids = list(self._ensure_filtered_cloud_ids())
         n = len(cloud_ids)
         if n == 0:
             return {'train': [], 'val': [], 'test': []}
@@ -522,6 +632,103 @@ class PartNetMobility(BaseDataset):
             f"{self.raw_file_structure}\n"
         )
         sys.exit(1)
+
+    def _load_motion_entries(self, raw_cloud_path: str) -> List[Dict]:
+        cloud_id = osp.basename(osp.normpath(raw_cloud_path))
+        if cloud_id in self._motion_cache:
+            return self._motion_cache[cloud_id]
+
+        mobility_path = osp.join(raw_cloud_path, 'mobility_v2.json')
+        if not osp.exists(mobility_path):
+            self._motion_cache[cloud_id] = []
+            return []
+
+        try:
+            with open(mobility_path, 'r') as f:
+                mobility_data = json.load(f)
+        except Exception as exc:
+            log.warning(
+                "Could not parse mobility file %s: %s",
+                mobility_path,
+                exc)
+            self._motion_cache[cloud_id] = []
+            return []
+
+        entries = _extract_motion_entries(mobility_data)
+        self._motion_cache[cloud_id] = entries
+        return entries
+
+    def _compute_motion_tensors(
+            self,
+            motion_entries: List[Dict],
+            pos: torch.Tensor,
+            part_ids: torch.Tensor) -> Optional[Dict[str, torch.Tensor]]:
+        if not motion_entries or pos.numel() == 0:
+            return None
+
+        device = pos.device
+        dtype = pos.dtype
+
+        origins = []
+        directions = []
+        bounds = []
+        joint_types = []
+
+        def _safe_tensor(values):
+            if values is None:
+                return None
+            try:
+                tensor = torch.tensor(values, dtype=dtype, device=device)
+            except (TypeError, ValueError):
+                return None
+            if tensor.numel() == 0 or torch.isnan(tensor).any() or torch.isinf(tensor).any():
+                return None
+            return tensor
+
+        for entry in motion_entries:
+            origin_list = entry.get('origin')
+            direction_list = entry.get('direction')
+            origin = _safe_tensor(origin_list)
+            direction = _safe_tensor(direction_list)
+            if origin is None or direction is None:
+                continue
+            norm = torch.linalg.norm(direction)
+            if torch.isnan(norm) or norm <= 1e-6:
+                continue
+            direction = direction / norm
+
+            mask = torch.zeros(part_ids.shape[0], dtype=torch.bool, device=device)
+            for pid in entry.get('parts', []):
+                if pid is None:
+                    continue
+                mask |= part_ids == int(pid)
+
+            if mask.any():
+                diffs = pos[mask] - origin
+                proj = (diffs * direction).sum(dim=1)
+                t_min = proj.min()
+                t_max = proj.max()
+            else:
+                t_min = torch.tensor(0.0, dtype=dtype, device=device)
+                t_max = torch.tensor(0.0, dtype=dtype, device=device)
+
+            if t_min > t_max:
+                t_min, t_max = t_max, t_min
+
+            origins.append(origin)
+            directions.append(direction)
+            bounds.append(torch.stack((t_min, t_max)))
+            joint_types.append(MOTION_JOINT_TYPE_TO_CODE.get(entry.get('joint'), -1))
+
+        if not origins:
+            return None
+
+        return {
+            'origins': torch.stack(origins, dim=0),
+            'directions': torch.stack(directions, dim=0),
+            'bounds': torch.stack(bounds, dim=0),
+            'types': torch.tensor(joint_types, dtype=torch.long, device=device),
+        }
     
     def read_single_raw_cloud(self, raw_cloud_path: str) -> Data:
         """Read and return a single point cloud as Data object.
@@ -563,6 +770,7 @@ class PartNetMobility(BaseDataset):
         
         # Read semantic labels
         labels_raw = read_labels_file(labels_file)
+        part_ids_tensor = torch.from_numpy(labels_raw.astype(np.int64)).to(pos.device)
 
         # Two-step remapping: object-local part_id -> name -> global class_idx.
         # Part IDs are NOT shared across objects, so we use this object's own
@@ -589,9 +797,33 @@ class PartNetMobility(BaseDataset):
             pos_offset=pos_offset,
             normal=normal,
             rgb=rgb,
-            y=y
+            y=y,
+            part_ids=part_ids_tensor
         )
-        
+
+        motion_entries = self._load_motion_entries(raw_cloud_path)
+        motion_tensors = self._compute_motion_tensors(
+            motion_entries,
+            data.pos,
+            part_ids_tensor)
+        if motion_tensors is not None:
+            data.motion_arrow_origins = motion_tensors['origins']
+            data.motion_arrow_directions = motion_tensors['directions']
+            data.motion_arrow_t_bounds = motion_tensors['bounds']
+            data.motion_arrow_types = motion_tensors['types']
+
+        cloud_id = osp.basename(osp.normpath(raw_cloud_path))
+        try:
+            cloud_id_int = int(cloud_id)
+        except ValueError:
+            cloud_id_int = -1
+        data.cloud_id_int = torch.full((data.num_nodes,), cloud_id_int, dtype=torch.long)
+
+        # Needed by mixed-split logic in on_device_transform.
+        all_ids = self.all_base_cloud_ids
+        is_val_cloud = cloud_id in all_ids.get('val', [])
+        data.is_val = torch.tensor([is_val_cloud] * data.num_nodes, dtype=torch.bool)
+
         return data
     
     @property

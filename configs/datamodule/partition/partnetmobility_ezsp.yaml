@@ -1,0 +1,12 @@
+# @package datamodule
+
+defaults:
+  - /datamodule/semantic/partnetmobility.yaml
+  - /datamodule/partition/default_ezsp.yaml
+
+# Keep one partition level for partition-stage metrics.
+contour_prior_min_size: [5]
+
+# Path where coacd_partnet.py wrote outputs: <coacd_output_dir>/<object_id>/coacd_hulls.glb
+coacd_output_dir: ${paths.data_dir}/coacd_out
+coacd_mesh_filename: coacd_hulls.glb

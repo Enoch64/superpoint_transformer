@@ -39,6 +39,13 @@ pre_transform:
         quantize_coords: ${datamodule.quantize_coords} # These quantized coordinates won't be used for training, but for val
         hist_key: 'y'
         hist_size: ${eval:'${datamodule.num_classes} + 1'}
+    - transform: KNN
+      params:
+        k: ${datamodule.knn}
+        r_max: ${datamodule.knn_r}
+        verbose: False
+        self_is_neighbor: False
+        save_as_csr: False
     # Sets correctly colorattribute (rgb, hsv, lab)
     - transform: PointFeatures
       params:

@@ -724,7 +724,8 @@ def visualize_3d(
         input[i_level + 1].draw_pos = super_pos
 
         # Draw the level-i+1 cluster centroids
-        idx_sp = torch.arange(data_i.super_index.max() + 1)
+        # Use the actual number of parent nodes to keep masks and colors aligned
+        idx_sp = torch.arange(super_pos.shape[0])
         colors = int_to_plotly_rgb(idx_sp)
         text = np.array([f"<b>#: {i}</b>" for i in idx_sp])
         ball_size = centroid_size if centroid_size else point_size * 3

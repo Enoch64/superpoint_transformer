@@ -27,6 +27,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     'PointFeatures',
+    'MotionArrowPointFeatures',
     'GroundElevation',
     'RoomPosition',
     'ColorAutoContrast',
@@ -178,6 +179,96 @@ class PointFeatures(Transform):
                 chunk_size=self.chunk_size)
             for key in geof_keys_needed:
                 data[key] = features[key]
+
+        return data
+
+
+class MotionArrowPointFeatures(Transform):
+    """Derive per-point descriptors relative to motion arrows.
+
+    Assumes the input ``Data`` carries the motion tensors produced by
+    ``PartNetMobility``: ``motion_arrow_origins`` (A,3),
+    ``motion_arrow_directions`` (A,3), ``motion_arrow_t_bounds`` (A,2),
+    and ``motion_arrow_types`` (A,). For each point we locate the
+    closest arrow segment, compute the signed projection along the
+    arrow, the clamped distance to that segment, and record whether the
+    projection falls within the arrow bounds.
+    """
+
+    def __init__(self, enabled: bool = True, eps: float = 1e-4):
+        self.enabled = enabled
+        self.eps = eps
+
+    @staticmethod
+    def _assign_default_features(data, num_points, device, dtype):
+        if num_points is None or num_points <= 0:
+            return data
+        zeros = torch.zeros(num_points, 1, dtype=dtype, device=device)
+        data.motion_arrow_min_dist = zeros.clone()
+        data.motion_arrow_proj = zeros.clone()
+        data.motion_arrow_clamped_proj = zeros.clone()
+        data.motion_arrow_in_bounds = zeros.clone()
+        data.motion_arrow_joint_code = torch.full(
+            (num_points, 1), -1, dtype=dtype, device=device)
+        return data
+
+    def _process(self, data):
+        if not self.enabled:
+            return data
+
+        pos = getattr(data, 'pos', None)
+        origins = getattr(data, 'motion_arrow_origins', None)
+        directions = getattr(data, 'motion_arrow_directions', None)
+        bounds = getattr(data, 'motion_arrow_t_bounds', None)
+        joint_types = getattr(data, 'motion_arrow_types', None)
+
+        if pos is None or pos.numel() == 0:
+            return data
+        if origins is None or directions is None or bounds is None or joint_types is None:
+            return self._assign_default_features(
+                data,
+                pos.shape[0],
+                pos.device,
+                pos.dtype)
+        if origins.numel() == 0:
+            return self._assign_default_features(
+                data,
+                pos.shape[0],
+                pos.device,
+                pos.dtype)
+
+        pos = pos.float()
+        device = pos.device
+        origins = origins.to(device=device, dtype=pos.dtype)
+        directions = directions.to(device=device, dtype=pos.dtype)
+        bounds = bounds.to(device=device, dtype=pos.dtype)
+        joint_types = joint_types.to(device=device)
+
+        diffs = pos.unsqueeze(1) - origins.unsqueeze(0)
+        proj = (diffs * directions.unsqueeze(0)).sum(dim=-1)
+        t_min = bounds[:, 0].unsqueeze(0)
+        t_max = bounds[:, 1].unsqueeze(0)
+        clamped_proj = torch.minimum(torch.maximum(proj, t_min), t_max)
+        closest = origins.unsqueeze(0) + clamped_proj.unsqueeze(-1) * directions.unsqueeze(0)
+        dist = torch.linalg.norm(pos.unsqueeze(1) - closest, dim=-1)
+
+        min_dist, min_idx = dist.min(dim=1)
+        gather = lambda tensor: torch.gather(tensor, 1, min_idx.unsqueeze(-1)).squeeze(-1)
+
+        best_proj = gather(proj)
+        best_clamped_proj = gather(clamped_proj)
+        t_min_best = bounds[:, 0].gather(0, min_idx)
+        t_max_best = bounds[:, 1].gather(0, min_idx)
+        joint_code = joint_types.gather(0, min_idx).to(pos.dtype)
+
+        inside = ((best_proj >= t_min_best - self.eps) &
+                  (best_proj <= t_max_best + self.eps)).float()
+
+        data.motion_arrow_min_dist = min_dist.unsqueeze(1)
+        data.motion_arrow_proj = best_proj.unsqueeze(1)
+        data.motion_arrow_clamped_proj = best_clamped_proj.unsqueeze(1)
+        data.motion_arrow_in_bounds = inside.unsqueeze(1)
+        data.motion_arrow_joint_code = joint_code.unsqueeze(1)
 
         return data
 

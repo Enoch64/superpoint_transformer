@@ -1540,7 +1540,7 @@ class PartitionAndSemanticModule(SemanticSegmentationModule):
                 y=sample.y,
                 x=sample.x,
                 edge_index=sample.edge_index,
-                partition=nag[1] if nag is not None else None)
+                partition=nag[-1] if nag is not None else None)
 
         else:
             return super().forward(sample)
@@ -1575,10 +1575,14 @@ class PartitionAndSemanticModule(SemanticSegmentationModule):
             self.train_n_inter_edge(output.n_inter_edge)
 
             if self.partition_during_training:
-                y_oracle = output.y_superpoint[:, :self.num_classes].argmax(dim=1)
-                self.partition_train_cm(
-                    pred=y_oracle,
-                    target=output.y_superpoint)
+                y_superpoint = getattr(output.partition, 'y', None)
+                if y_superpoint is None:
+                    log.warning('Skipping train superpoint metrics: partition lacks labels')
+                else:
+                    y_oracle = y_superpoint[:, :self.num_classes].argmax(dim=1)
+                    self.partition_train_cm(
+                        pred=y_oracle,
+                        target=y_superpoint)
 
     def train_step_log_metrics(self) -> None:
         if not self.training_partition_stage:
@@ -1638,13 +1642,17 @@ class PartitionAndSemanticModule(SemanticSegmentationModule):
         else:
             self.val_partition_loss(loss.detach())
 
-            y_oracle = output.y_superpoint[:, :self.num_classes].argmax(dim=1)
-            self.partition_val_cm(
-                pred=y_oracle,
-                target=output.y_superpoint)
+            y_superpoint = getattr(output.partition, 'y', None)
+            if y_superpoint is None:
+                log.warning('Skipping val superpoint metrics: partition lacks labels')
+            else:
+                y_oracle = y_superpoint[:, :self.num_classes].argmax(dim=1)
+                self.partition_val_cm(
+                    pred=y_oracle,
+                    target=y_superpoint)
 
-            self.val_n_sp(output.partition.num_points)
-            self.val_n_p(output.x.shape[0])
+                self.val_n_sp(output.partition.num_points)
+                self.val_n_p(output.x.shape[0])
 
     def validation_step_log_metrics(self) -> None:
         """Log validation metrics after a single step with the content
@@ -1701,10 +1709,15 @@ class PartitionAndSemanticModule(SemanticSegmentationModule):
                 return
             self.test_partition_loss(loss.detach())
 
-            y_oracle = output.y_superpoint[:, :self.num_classes].argmax(dim=1)
+            y_superpoint = getattr(output.partition, 'y', None)
+            if y_superpoint is None:
+                log.warning('Skipping test superpoint metrics: partition lacks labels')
+                return
+
+            y_oracle = y_superpoint[:, :self.num_classes].argmax(dim=1)
             self.partition_test_cm(
                 pred=y_oracle,
-                target=output.y_superpoint)
+                target=y_superpoint)
             
             self.test_n_sp(output.partition.num_points)
             self.test_n_p(output.x.shape[0])

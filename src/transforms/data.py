@@ -349,11 +349,14 @@ class NAGSelectByKey(Transform):
         # Ensure the mask is a boolean tensor
         dtype = mask.dtype
         if dtype != torch.bool:
-            if self.strict:
-                raise ValueError(
-                    f'`{self.key}` attribute has dtype={dtype} but '
-                    f'dtype=torch.bool was expected')
-            return nag
+            # Accept 0/1 integer masks by casting to bool; anything else is invalid
+            if torch.is_floating_point(mask) or not torch.all((mask == 0) | (mask == 1)):
+                if self.strict:
+                    raise ValueError(
+                        f'`{self.key}` attribute has dtype={dtype} but '
+                        f'dtype=torch.bool was expected')
+                return nag
+            mask = mask.to(torch.bool)
 
         # Ensure the mask size matches
         expected_size = torch.Size((nag[self.level].num_nodes,))

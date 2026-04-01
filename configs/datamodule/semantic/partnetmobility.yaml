@@ -30,6 +30,10 @@ in_memory: False
 # SampleRadiusSubgraphs on-device transforms)
 load_full_res_idx: True
 
+# Enable motion-aware handcrafted features derived from mobility arrows
+enable_motion_features: True
+
+
 # point features used for the partition
 partition_hf:
   - 'rgb'
@@ -47,10 +51,21 @@ point_hf:
   - 'verticality'
   - 'elevation'
   - 'rgb'
+  - 'motion_arrow_min_dist'
+  - 'motion_arrow_proj'
+  - 'motion_arrow_clamped_proj'
+  - 'motion_arrow_in_bounds'
+  - 'motion_arrow_joint_code'
 
 # segment-wise features
 segment_base_hf: []
-segment_mean_hf: []
+segment_mean_hf:
+  - 'motion_arrow_min_dist'
+  - 'motion_arrow_proj'
+  - 'motion_arrow_clamped_proj'
+  - 'motion_arrow_in_bounds'
+  - 'motion_arrow_joint_code'
+# segment_mean_hf: []
 segment_std_hf: []
 
 # edge features used for training
