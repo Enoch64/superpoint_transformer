@@ -1,0 +1,112 @@
+# @package _global_
+
+# SPT on PartNetMobility with CoACD mesh-based partitioning (no learned partition).
+# Preserves all handcrafted features including motion arrows.
+# Uses spt-1 (1 down stage) since the mesh partition produces 3 NAG levels.
+#
+# python src/train.py experiment=semantic/partnetmobility_mesh
+
+defaults:
+  - override /datamodule: semantic/partnetmobility.yaml
+  - override /model: semantic/spt-1.yaml
+  - override /trainer: gpu.yaml
+
+trainer:
+  max_epochs: 100
+
+model:
+  optimizer:
+    lr: 0.01
+    weight_decay: 1e-2
+  # spt-1 has no up stages, so multi-stage loss is not supported
+  multi_stage_loss_lambdas: null
+  # Single-stage only supports 'ce', 'wce', or 'kl' (not 'ce_kl')
+  loss_type: 'ce'
+
+logger:
+  wandb:
+    project: "spt_partnetmobility"
+    name: "SPT-PartNetMobility-MeshPartition"
+
+datamodule:
+  # MeshComponentPartition parameters
+  coacd_output_dir: ${paths.data_dir}partnet/coacd_out
+  coacd_mesh_filename: coacd_hulls.glb
+  mesh_sub_voxel: 0.05
+
+  # Edge features: only those computable without RadiusHorizontalGraph subedges.
+  # Dropped: mean_off, std_off, mean_dist, angle_source, angle_target
+  edge_hf:
+    - 'centroid_dir'
+    - 'centroid_dist'
+    - 'normal_angle'
+    - 'log_length'
+    - 'log_surface'
+    - 'log_volume'
+    - 'log_size'
+
+  # RadiusHorizontalGraph params: 2 partition levels (sub-partitions, components)
+  graph_gap: [0.1, 0.2]
+  graph_chunk: [1e6, 1e5]
+
+  # CutPursuit params no longer used, but keep 2-element lists for consistency
+  pcp_regularization: [0.01, 0.05]
+  pcp_spatial_weight: [1e-1, 1e-1]
+  pcp_cutoff: [5, 5]
+
+  # Override pre_transform to use MeshComponentPartition instead of CutPursuit
+  pre_transform:
+    - transform: DataTo
+      params:
+        device: 'cuda'
+    - transform: SaveNodeIndex
+      params:
+        key: 'sub'
+    - transform: GridSampling3D
+      params:
+        size: ${datamodule.voxel}
+        hist_key: 'y'
+        hist_size: ${eval:'${datamodule.num_classes} + 1'}
+        inplace: True
+        chunk_size: 10000000
+    - transform: KNN
+      params:
+        k: ${datamodule.knn}
+        r_max: ${datamodule.knn_r}
+        verbose: False
+    - transform: PointFeatures
+      params:
+        keys: ${datamodule.point_hf_preprocess}
+        k_min: 1
+        k_step: ${datamodule.knn_step}
+        k_min_search: ${datamodule.knn_min_search}
+        overwrite: ${datamodule.point_hf_overwrite}
+    - transform: MotionArrowPointFeatures
+      params:
+        enabled: ${datamodule.enable_motion_features}
+    - transform: GroundElevation
+      params:
+        model: 'ransac'
+        z_threshold: ${datamodule.ground_threshold}
+        xy_grid: ${datamodule.ground_xy_grid}
+        scale: ${datamodule.ground_scale}
+    # ---- Mesh-based partition (replaces AdjacencyGraph + CutPursuit + RadiusHorizontalGraph) ----
+    - transform: MeshComponentPartition
+      params:
+        coacd_output_dir: ${datamodule.coacd_output_dir}
+        coacd_mesh_filename: ${datamodule.coacd_mesh_filename}
+        sub_voxel: ${datamodule.mesh_sub_voxel}
+        gap_eps: 1e-3
+        verbose: False
+    # ---- Post-partition ----
+    - transform: SegmentFeatures
+      params:
+        n_min: 32
+        n_max: 128
+        keys: ${datamodule.segment_base_hf_preprocess}
+        mean_keys: ${datamodule.segment_mean_hf_preprocess}
+        std_keys: ${datamodule.segment_std_hf_preprocess}
+        strict: False
+    - transform: NAGTo
+      params:
+        device: 'cpu'

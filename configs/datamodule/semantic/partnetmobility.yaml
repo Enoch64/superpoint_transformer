@@ -65,7 +65,6 @@ segment_mean_hf:
   - 'motion_arrow_clamped_proj'
   - 'motion_arrow_in_bounds'
   - 'motion_arrow_joint_code'
-# segment_mean_hf: []
 segment_std_hf: []
 
 # edge features used for training

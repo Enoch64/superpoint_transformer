@@ -29,6 +29,7 @@ __all__ = [
     'CutPursuitPartition',
     'GridPartition',
     'GreedyContourPriorPartition',
+    'MeshComponentPartition',
     'MeshHierarchyPartition']
 
 
@@ -666,6 +667,385 @@ class GreedyContourPriorPartition(Transform):
         data.x = self.feature_fusion(data.x, data.pos * self.spatial_weight)
 
         return data
+
+
+class MeshComponentPartition(Transform):
+    """Partition a point cloud using CoACD mesh decomposition while
+    preserving all original point features.
+
+    Each point is assigned to its nearest CoACD convex component.
+    An intermediate sub-partition level is created within each component
+    using spatial grid quantization, producing a 3-level NAG compatible
+    with transformer architectures that require hierarchical input.
+
+    Output NAG levels:
+      - Level 0: Original points with all features
+      - Level 1: Grid-based sub-partitions within each component
+      - Level 2: CoACD convex components
+
+    :param coacd_output_dir: str or Path
+        Directory containing per-object CoACD outputs.
+        Expected structure: <coacd_output_dir>/<object_id>/<mesh_filename>
+    :param coacd_mesh_filename: str
+        Name of the CoACD mesh file within each object directory.
+    :param sub_voxel: float
+        Grid cell size for creating sub-partitions within each
+        component.  Larger values produce fewer, larger superpoints.
+    :param verbose: bool
+        Whether to log progress information.
+    """
+
+    _IN_TYPE = Data
+    _OUT_TYPE = NAG
+
+    def __init__(
+            self,
+            coacd_output_dir=None,
+            coacd_mesh_filename='coacd_hulls.glb',
+            sub_voxel=0.05,
+            gap_eps=1e-3,
+            verbose=False):
+        default_dir = Path('data') / 'partnet' / 'coacd_out'
+        self.coacd_output_dir = (
+            Path(coacd_output_dir) if coacd_output_dir else default_dir)
+        self.coacd_mesh_filename = coacd_mesh_filename
+        self.sub_voxel = sub_voxel
+        self.gap_eps = gap_eps
+        self.verbose = verbose
+
+    def _process(self, data):
+        device = data.device
+
+        # Load and split the CoACD mesh
+        mesh_path = self._infer_mesh_path(data)
+        if mesh_path is None:
+            raise ValueError(
+                "Cannot find CoACD mesh for cloud_id_int="
+                f"{getattr(data, 'cloud_id_int', None)}")
+
+        mesh = self._load_mesh(mesh_path)
+        components = mesh.split(only_watertight=False)
+        if len(components) == 0:
+            raise ValueError("CoACD mesh has no components")
+
+        if self.verbose:
+            log.info(
+                "Loaded %d CoACD components from %s",
+                len(components), mesh_path)
+
+        # Assign each point to its nearest component
+        points = data.pos.cpu().numpy()
+        comp_labels = self._assign_to_components(points, components)
+
+        # Compact component labels to remove empty components (gaps
+        # cause "Indices must be dense" errors downstream)
+        unique_comps, comp_labels = np.unique(
+            comp_labels, return_inverse=True)
+        components = [components[i] for i in unique_comps]
+
+        # Create fine sub-partitions within each component
+        sp_labels, n_sp = self._grid_sub_partition(
+            points, comp_labels, self.sub_voxel)
+
+        # Map each sub-partition to its parent component
+        sp_to_comp = self._sp_to_component(
+            sp_labels, comp_labels, n_sp, len(components))
+
+        # ------ Level 0: original points ------
+        data.super_index = torch.from_numpy(
+            sp_labels.astype('int64')).to(device)
+        data.node_size = torch.ones(
+            data.num_nodes, device=device, dtype=torch.long)
+
+        # ------ Build mesh-topology edges ------
+        comp_adj = self._component_adjacency(components, self.gap_eps)
+        comp_edge_index = self._adjacency_to_edge_index(comp_adj, len(components))
+        sp_edge_index = self._intra_component_edges(sp_to_comp, len(components))
+
+        # ------ Level 1: sub-partition superpoints ------
+        level1 = self._build_level1(
+            data, sp_labels, sp_to_comp, n_sp, device,
+            edge_index=sp_edge_index)
+
+        # ------ Level 2: components ------
+        level2 = self._build_level2(
+            level1, sp_to_comp, len(components), components, device,
+            edge_index=comp_edge_index)
+
+        nag = NAG([data, level1, level2], start_i_level=0)
+        try:
+            nag = nag.to(device)
+        except Exception:
+            pass
+
+        return nag
+
+    # ----- mesh loading / path resolution -----
+
+    def _infer_mesh_path(self, data):
+        cloud_id_int = getattr(data, 'cloud_id_int', None)
+        if cloud_id_int is None:
+            return None
+        if hasattr(cloud_id_int, 'numel') and cloud_id_int.numel() > 0:
+            cloud_id_int = int(cloud_id_int.reshape(-1)[0].item())
+        elif isinstance(cloud_id_int, (list, tuple)):
+            cloud_id_int = int(cloud_id_int[0])
+        else:
+            try:
+                cloud_id_int = int(cloud_id_int)
+            except Exception:
+                return None
+        if cloud_id_int < 0:
+            return None
+        path = (
+            self.coacd_output_dir / str(cloud_id_int)
+            / self.coacd_mesh_filename)
+        return str(path) if path.exists() else None
+
+    @staticmethod
+    def _load_mesh(mesh_path):
+        mesh = trimesh.load_mesh(str(mesh_path), process=False)
+        if isinstance(mesh, trimesh.Scene):
+            meshes = [
+                g for g in mesh.geometry.values()
+                if isinstance(g, trimesh.Trimesh)]
+            mesh = trimesh.util.concatenate(meshes)
+        elif isinstance(mesh, list):
+            meshes = [
+                g for g in mesh if isinstance(g, trimesh.Trimesh)]
+            mesh = trimesh.util.concatenate(meshes)
+        return mesh
+
+    # ----- point-to-component assignment -----
+
+    @staticmethod
+    def _assign_to_components(points, components):
+        """Assign each point to the nearest CoACD component vertex
+        using a single KDTree query (much faster than per-component
+        surface distance computation).
+        """
+        from scipy.spatial import cKDTree
+
+        all_verts = []
+        vert_labels = []
+        for comp_id, comp in enumerate(components):
+            verts = np.asarray(comp.vertices)
+            all_verts.append(verts)
+            vert_labels.append(
+                np.full(len(verts), comp_id, dtype=np.int64))
+
+        all_verts = np.concatenate(all_verts, axis=0)
+        vert_labels = np.concatenate(vert_labels, axis=0)
+
+        tree = cKDTree(all_verts)
+        _, idx = tree.query(points, k=1, workers=-1)
+        return vert_labels[idx]
+
+    # ----- grid-based sub-partitioning -----
+
+    @staticmethod
+    def _grid_sub_partition(points, comp_labels, voxel_size):
+        """Subdivide each component into smaller superpoints using a
+        spatial grid.  Returns per-point superpoint IDs and the total
+        number of superpoints.
+        """
+        n = len(points)
+        sp_labels = np.empty(n, dtype=np.int64)
+        current_id = 0
+
+        for comp_id in np.unique(comp_labels):
+            mask = comp_labels == comp_id
+            comp_pts = points[mask]
+
+            # Quantise to grid cells
+            grid = np.floor(comp_pts / voxel_size).astype(np.int64)
+            grid -= grid.min(axis=0)
+
+            # Unique cell IDs within this component
+            _, cell_ids = np.unique(grid, axis=0, return_inverse=True)
+
+            sp_labels[mask] = cell_ids + current_id
+            current_id += int(cell_ids.max()) + 1
+
+        return sp_labels, current_id
+
+    @staticmethod
+    def _sp_to_component(sp_labels, comp_labels, n_sp, n_comp):
+        """Map each sub-partition ID to its parent component ID."""
+        mapping = np.zeros(n_sp, dtype=np.int64)
+        for sp_id in range(n_sp):
+            # All points in a sub-partition share the same component
+            idx = np.where(sp_labels == sp_id)[0]
+            if len(idx) > 0:
+                mapping[sp_id] = comp_labels[idx[0]]
+        return mapping
+
+    # ----- mesh-topology edge construction -----
+
+    @staticmethod
+    def _component_adjacency(components, eps=1e-3):
+        """Build component adjacency dict using bounding-box gap test,
+        mirroring hierarchical_partitioning._construct_adjacency_graph.
+        Two components are adjacent if their bounding boxes are within
+        `eps` of each other.
+        """
+        from scipy.spatial import cKDTree
+
+        adj = {i: set() for i in range(len(components))}
+        if len(components) < 2:
+            return adj
+
+        # Fast: build KDTree from all component vertices, tag by comp ID
+        all_verts = []
+        vert_comp = []
+        for cid, comp in enumerate(components):
+            v = np.asarray(comp.vertices)
+            all_verts.append(v)
+            vert_comp.append(np.full(len(v), cid, dtype=np.int64))
+        all_verts = np.concatenate(all_verts, axis=0)
+        vert_comp = np.concatenate(vert_comp, axis=0)
+
+        tree = cKDTree(all_verts)
+        pairs = tree.query_pairs(r=eps, output_type='ndarray')
+        for idx0, idx1 in pairs:
+            c0 = int(vert_comp[idx0])
+            c1 = int(vert_comp[idx1])
+            if c0 != c1:
+                adj[c0].add(c1)
+                adj[c1].add(c0)
+
+        return adj
+
+    @staticmethod
+    def _adjacency_to_edge_index(adj, num_nodes):
+        """Convert adjacency dict {node: set(neighbors)} to trimmed
+        edge_index tensor [2, E] where source < target (no self-loops,
+        no duplicates)."""
+        edges = set()
+        for i, neighbors in adj.items():
+            for j in neighbors:
+                if i < j:
+                    edges.add((i, j))
+                elif j < i:
+                    edges.add((j, i))
+        if not edges:
+            # Fully-connected fallback for single-component objects
+            for i in range(num_nodes):
+                for j in range(i + 1, num_nodes):
+                    edges.add((i, j))
+        if not edges:
+            return torch.empty((2, 0), dtype=torch.long)
+        edges = sorted(edges)
+        return torch.tensor(edges, dtype=torch.long).t().contiguous()
+
+    @staticmethod
+    def _intra_component_edges(sp_to_comp, n_comp):
+        """Build trimmed edges between sub-partitions that share the
+        same component (full clique within each component, stored as
+        i < j only).  Returns edge_index [2, E] tensor.
+        """
+        edges = []
+        for cid in range(n_comp):
+            sp_ids = np.where(sp_to_comp == cid)[0]
+            if len(sp_ids) < 2:
+                continue
+            for i in range(len(sp_ids)):
+                for j in range(i + 1, len(sp_ids)):
+                    edges.append((int(sp_ids[i]), int(sp_ids[j])))
+        if not edges:
+            return torch.empty((2, 0), dtype=torch.long)
+        return torch.tensor(edges, dtype=torch.long).t().contiguous()
+
+    # ----- NAG level construction -----
+
+    def _build_level1(self, data, sp_labels, sp_to_comp, n_sp, device,
+                       edge_index=None):
+        """Build the sub-partition (level 1) Data object."""
+        sp_labels_t = torch.from_numpy(sp_labels.astype('int64')).to(device)
+        pos = data.pos
+
+        # Superpoint centroids
+        centroids = scatter_mean(pos, sp_labels_t, dim=0, dim_size=n_sp)
+
+        # Node sizes
+        node_size = torch.zeros(n_sp, device=device, dtype=torch.long)
+        ones = torch.ones(pos.shape[0], device=device, dtype=torch.long)
+        node_size.scatter_add_(0, sp_labels_t, ones)
+
+        # Cluster (sub): maps from level-1 nodes → level-0 point indices
+        # Sort point indices by their superpoint assignment
+        order = sp_labels_t.argsort()
+        sorted_sp = sp_labels_t[order]
+        sizes = node_size.long()
+        pointer = torch.cat([
+            torch.zeros(1, device=device, dtype=torch.long),
+            sizes.cumsum(dim=0)])
+        sub = Cluster(pointer, order)
+
+        # Super index: sub-partition → component
+        super_index = torch.from_numpy(
+            sp_to_comp.astype('int64')).to(device)
+
+        # Aggregate label histograms if available
+        level1 = Data(
+            pos=centroids,
+            sub=sub,
+            node_size=node_size,
+            super_index=super_index,
+            edge_index=edge_index.to(device) if edge_index is not None else None)
+
+        if 'y' in data.keys and data.y is not None:
+            if data.y.dim() == 2:
+                level1.y = scatter_sum(
+                    data.y, sp_labels_t, dim=0, dim_size=n_sp)
+                torch.cuda.empty_cache()
+
+        if data.obj is not None and isinstance(data.obj, InstanceData):
+            level1.obj = data.obj.merge(sp_labels_t)
+
+        return level1
+
+    def _build_level2(self, level1, sp_to_comp, n_comp, components, device,
+                       edge_index=None):
+        """Build the component (level 2) Data object."""
+        sp_to_comp_t = torch.from_numpy(
+            sp_to_comp.astype('int64')).to(device)
+
+        # Component centroids from mesh geometry
+        comp_centers = np.array(
+            [c.centroid for c in components], dtype=np.float32)
+        centroids = torch.from_numpy(comp_centers).to(device)
+
+        # Node sizes (number of sub-partitions per component)
+        n_sp = level1.num_nodes
+        node_size = torch.zeros(n_comp, device=device, dtype=torch.long)
+        ones = torch.ones(n_sp, device=device, dtype=torch.long)
+        node_size.scatter_add_(0, sp_to_comp_t, ones)
+
+        # Cluster: maps from level-2 nodes → level-1 node indices
+        order = sp_to_comp_t.argsort()
+        sizes = node_size.long()
+        pointer = torch.cat([
+            torch.zeros(1, device=device, dtype=torch.long),
+            sizes.cumsum(dim=0)])
+        sub = Cluster(pointer, order)
+
+        level2 = Data(
+            pos=centroids,
+            sub=sub,
+            node_size=node_size,
+            edge_index=edge_index.to(device) if edge_index is not None else None)
+
+        # Aggregate label histograms from level 1
+        if level1.y is not None:
+            level2.y = scatter_sum(
+                level1.y, sp_to_comp_t, dim=0, dim_size=n_comp)
+            torch.cuda.empty_cache()
+
+        if level1.obj is not None and isinstance(level1.obj, InstanceData):
+            level2.obj = level1.obj.merge(sp_to_comp_t)
+
+        return level2
 
 
 class MeshHierarchyPartition(Transform):

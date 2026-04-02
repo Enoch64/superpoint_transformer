@@ -1,0 +1,36 @@
+# @package _global_
+
+# Ablation: PartNetMobility WITHOUT motion arrow features.
+# python train.py experiment=semantic/partnetmobility_no_motion
+
+defaults:
+  - override /datamodule: semantic/partnetmobility.yaml
+  - override /model: semantic/spt-2.yaml
+  - override /trainer: gpu.yaml
+
+trainer:
+  max_epochs: 100
+
+model:
+  optimizer:
+    lr: 0.01
+    weight_decay: 1e-2
+
+logger:
+  wandb:
+    project: "spt_partnetmobility"
+    name: "SPT-PartNetMobility-NoMotion"
+
+# ── Disable motion arrow features ──────────────────────────────
+datamodule:
+  enable_motion_features: False
+
+  point_hf:
+    - 'linearity'
+    - 'planarity'
+    - 'scattering'
+    - 'verticality'
+    - 'elevation'
+    - 'rgb'
+
+  segment_mean_hf: []
