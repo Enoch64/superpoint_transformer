@@ -148,6 +148,11 @@ dmypy.json
 configs/local/default.yaml
 .data/
 /data/
+!/data/partnet/
+!/data/partnet/raw/
+!/data/partnet/raw/**
+!/data/partnet/coacd_out/
+!/data/partnet/coacd_out/**
 .logs/
 /logs/
 .env
