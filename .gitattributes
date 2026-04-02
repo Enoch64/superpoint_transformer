@@ -1,0 +1,2 @@
+data/partnet/raw/** filter=lfs diff=lfs merge=lfs -text
+data/partnet/coacd_out/** filter=lfs diff=lfs merge=lfs -text

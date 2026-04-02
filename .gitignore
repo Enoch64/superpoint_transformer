@@ -173,3 +173,10 @@ local
 ckpt
 outputs
 wandb
+
+
+!data/partnet/
+!data/partnet/raw/
+!data/partnet/raw/**
+!data/partnet/coacd_out/
+!data/partnet/coacd_out/**
